@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkpointing without snapshots: recovering a Linux box when LVM won't help you &mdash; Finner1909</title>
+<meta name="description" content="The mini PC had zero free extents, so LVM snapshots were off the table. What replaced them: a copy-based checkpoint tool, a manifest that refuses to restore on a hash mismatch, and three failure modes found the hard way.">
+<meta name="author" content="Finner1909">
+<link rel="canonical" href="https://finner1909.github.io/checkpointing-without-snapshots/">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Checkpointing without snapshots: recovering a Linux box when LVM won't help you">
+<meta property="og:description" content="The mini PC had zero free extents, so LVM snapshots were off the table. What replaced them: a copy-based checkpoint tool, a manifest that refuses to restore on a hash mismatch, and three failure modes found the hard way.">
+<meta property="og:url" content="https://finner1909.github.io/checkpointing-without-snapshots/">
+<meta name="twitter:card" content="summary">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+<header class="site-head">
+  <a class="brand" href="../">Finner1909</a>
+  <span class="nav"><a href="https://github.com/Finner1909">github.com/Finner1909</a></span>
+</header>
+<article class="entry">
+<h1>Checkpointing without snapshots: recovering a Linux box when LVM won't help you</h1>
+<p class="byline">Finner1909 &middot; 20 August 2026</p>
+<p>Every guide to &ldquo;safely upgrading your self-hosted stack&rdquo; starts the same way: take a snapshot first. LVM thin snapshot, Btrfs subvolume, ZFS dataset — pick your flavour, roll back in a second if the upgrade eats your database. It&rsquo;s genuinely great advice. It&rsquo;s also advice I couldn&rsquo;t take on the mini PC that runs my self-hosted services, and it took me an embarrassingly long time to notice.</p>
+<p>I found out at the worst possible moment, which is to say five minutes before a container image bump I wasn&rsquo;t confident about. I went to carve out a snapshot volume and got this:</p>
+<pre><code>$ sudo vgs --units g
+  VG        #PV #LV #SN Attr   VSize   VFree
+  ubuntu-vg   1   1   0 wz--n- 473.87g    0g
+</code></pre>
+<p><code>VFree 0</code>. Ubuntu&rsquo;s guided installer had handed the whole physical volume to a single ext4 logical volume, which is a perfectly reasonable default and completely fatal to snapshots. LVM snapshots need unallocated extents in the volume group to hold the copy-on-write data. There were none. Not &ldquo;not many&rdquo; — zero. And you can&rsquo;t shrink a mounted ext4 filesystem to get some back, so the fix was going to involve a live USB and an afternoon I didn&rsquo;t have.</p>
+<p>This turns out to be a very common way to end up snapshot-less, and it&rsquo;s not the only one. If you&rsquo;re on LVM thin provisioning, your thin pool can fill and start rejecting new snapshots. If you&rsquo;re on a cloud provider&rsquo;s block storage, volume snapshots may be a paid API you can&rsquo;t call from inside the guest. Plenty of NAS boxes and ARM SBCs ship ext4 on plain partitions with no volume manager underneath at all. And Docker&rsquo;s default <code>local</code> volume driver has never had a snapshot concept — a named volume is just a directory under <code>/var/lib/docker/volumes</code>, and whatever the host filesystem can do is what you get.</p>
+<p>So I did the boring thing instead, and I&rsquo;d argue it&rsquo;s underrated: I built a copy-based checkpoint tool. Not a backup system — I already had one of those, running nightly to a different machine. This is something else. It&rsquo;s the &ldquo;I&rsquo;m about to do something stupid, let me put a bookmark here&rdquo; button.</p>
+<h2>The model: a tagged copy plus a manifest</h2>
+<p>The whole idea fits in one sentence. A checkpoint is a compressed copy of some state, plus a small JSON manifest describing it, appended to a catalog. A restore verifies the copy against the manifest, then puts it back.</p>
+<p>That second half is the part people skip, and it&rsquo;s the part that matters. A directory full of <code>appdata.tar.gz.2026-01-14.bak</code> files is not a recovery system; it&rsquo;s a pile of tarballs you&rsquo;ll be afraid to trust at 1 a.m. The manifest is what turns &ldquo;I think this one&rsquo;s good&rdquo; into &ldquo;this one is byte-for-byte what was there at 19:58 UTC on the 18th, here&rsquo;s the hash, and the restore path refuses to run if it doesn&rsquo;t match.&rdquo;</p>
+<p>Here&rsquo;s what one looks like:</p>
+<pre><code class="language-json">{
+  &quot;id&quot;: &quot;20260818T195820Z-049328b6&quot;,
+  &quot;kind&quot;: &quot;dir&quot;,
+  &quot;source&quot;: &quot;/srv/appdata/webapp&quot;,
+  &quot;description&quot;: &quot;pre-upgrade, v1.2.3 known good&quot;,
+  &quot;created&quot;: &quot;2026-08-18T19:58:20Z&quot;,
+  &quot;host&quot;: &quot;host01&quot;,
+  &quot;archive&quot;: &quot;data.tar.zst&quot;,
+  &quot;sha256&quot;: &quot;aa6554ded8247adaf53d2c98e417dcb23f3226c9b21b688c7679f00f060e9332&quot;,
+  &quot;bytes&quot;: 169,
+  &quot;entries&quot;: 4
+}
+</code></pre>
+<p>Nothing clever. It&rsquo;s <code>jq -n</code> writing a file next to the archive, and the same JSON appended as one line to <code>catalog.jsonl</code>. Append-only JSON Lines is exactly the right shape here: <code>jq</code> can read it, <code>tail</code> can read it, and a partially-written line can&rsquo;t corrupt the entries before it.</p>
+<h2>The commands</h2>
+<p>Three ways in, because self-hosted state comes in three shapes: bind-mounted directories, individual config files, and Docker named volumes.</p>
+<pre><code class="language-bash">ckpt checkpoint-dir    /srv/appdata/webapp  &quot;pre-upgrade, v1.2.3 known good&quot;
+ckpt checkpoint-file   /srv/webapp/app.conf &quot;known-good config&quot;
+ckpt checkpoint-volume webapp_pgdata        &quot;before schema migration&quot;
+</code></pre>
+<p>The directory case is the one you&rsquo;ll use most, and it&rsquo;s four lines of actual work:</p>
+<pre><code class="language-bash">id=$(date -u +%Y%m%dT%H%M%SZ)-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')
+mkdir -p &quot;$STORE/$id&quot;
+tar -C &quot;$src&quot; --numeric-owner -cf - . | zstd -q -3 -o &quot;$STORE/$id/data.tar.zst&quot;
+# ...then hash the archive and write the manifest
+</code></pre>
+<p>The volume case needs a helper container, because on rootless Docker you can&rsquo;t read <code>/var/lib/docker/volumes</code> from the host anyway:</p>
+<pre><code class="language-bash">docker run --rm -v &quot;$vol&quot;:/src:ro alpine:3.22 \
+  tar -C /src --numeric-owner -cf - . | zstd -q -3 -o &quot;$STORE/$id/data.tar.zst&quot;
+</code></pre>
+<p>Then the read side:</p>
+<pre><code>$ ckpt list
+20260818T195820Z-049328b6  dir  2026-08-18T19:58:20Z  169  /srv/appdata/webapp  pre-upgrade, v1.2.3 known good
+
+$ ckpt show 20260818T195820Z-049328b6
+{ ...manifest... }
+integrity: OK
+</code></pre>
+<p><code>show</code> re-hashes the archive on disk every time. It&rsquo;s cheap, and it means bit rot in the store surfaces when you look at a checkpoint rather than when you try to use it.</p>
+<p>Restore verifies first, then stages, then swaps:</p>
+<pre><code class="language-bash">want=$(jq -r .sha256 &quot;$m&quot;)
+have=$(sha256sum &quot;$STORE/$id/data.tar.zst&quot; | cut -d' ' -f1)
+[[ $want == &quot;$have&quot; ]] || die &quot;checksum mismatch for $id - refusing to restore&quot;
+
+stage=$(mktemp -d &quot;${dest%/}.ckpt-stage.XXXX&quot;)
+zstd -dc &quot;$STORE/$id/data.tar.zst&quot; | tar -C &quot;$stage&quot; --numeric-owner -xf -
+mv &quot;$dest&quot; &quot;${dest}.ckpt-old.$$&quot;
+mv &quot;$stage&quot; &quot;$dest&quot;
+rm -rf &quot;${dest}.ckpt-old.$$&quot;
+</code></pre>
+<p>The staging directory is deliberately a <em>sibling</em> of the target, not somewhere under <code>/tmp</code>. On this box <code>/tmp</code> is tmpfs, so staging there would make the final <code>mv</code> a full cross-filesystem copy of everything you just extracted, at exactly the moment you least want a slow operation. As a sibling it&rsquo;s a rename: atomic, instant, and it means the live directory is never in a half-extracted state.</p>
+<p>I know that&rsquo;s the right design because I got it wrong the first time and watched it eat a volume.</p>
+<h2>Three things that bit me</h2>
+<p><strong>Busybox tar can&rsquo;t read zstd, and my restore deleted first.</strong> My original volume restore mounted the store into the helper container and ran <code>rm -rf /dst/* &amp;&amp; tar -C /dst -xf /in/data.tar.zst</code>. The <code>rm</code> succeeded. The tar did this:</p>
+<pre><code>tar: invalid tar magic
+</code></pre>
+<p>Alpine&rsquo;s busybox tar handles gzip, bzip2 and xz, but not zstd. So I had a wiped volume and an archive it couldn&rsquo;t read. In a scratch environment that&rsquo;s a funny five minutes; on real state it&rsquo;s the exact disaster the tool exists to prevent. Two fixes, both necessary: decompress with the host&rsquo;s <code>zstd</code> and pipe the plain tar stream into the container over stdin, and never delete anything until the new copy is fully extracted. The volume path now extracts into <code>/dst/.ckpt-stage</code>, <em>then</em> clears the old contents, then moves the staged files into place.</p>
+<p><strong>A restore can &ldquo;succeed&rdquo; and still leave the service broken.</strong> Restore a root-owned archive as a non-root user and GNU tar does not warn you, does not fail, and exits 0:</p>
+<pre><code>$ zstd -dc data.tar.zst | tar -C ./restore --numeric-owner -xf - ; echo &quot;exit=$?&quot;
+exit=0
+$ ls -ln ./restore
+-rw-r--r-- 1 1001 1001    3 Aug 18 20:56 marker
+drwxr-xr-x 2 1001 1001 4096 Aug 18 20:56 sub
+</code></pre>
+<p>Those files were <code>root/root</code> in the archive. They came back as <code>1001/1001</code>, silently, and a service that checks ownership on its data directory will refuse to start with an error that points nowhere near the restore. Ownership only survives if the process doing the extraction can actually chown — so restore volumes through a container running as root, restore host paths as root, and if your tool can&rsquo;t, make it say so loudly rather than exit 0.</p>
+<p><strong>My first corruption test passed for the wrong reason.</strong> I flipped a byte in an archive to prove the checksum guard worked, and <code>show</code> cheerfully reported <code>integrity: OK</code>. Ten minutes of suspicion later:</p>
+<pre><code>$ dd if=data.tar.zst bs=1 skip=100 count=1 status=none | od -An -tx1
+ 00
+</code></pre>
+<p>I&rsquo;d written a zero over a byte that was already zero. Writing <code>\xde\xad\xbe\xef</code> at a different offset gave the result I wanted — <code>integrity: FAILED</code>, restore refusing to run, live data untouched — but the lesson stuck: a negative test that passes on the first attempt deserves more scrutiny than one that fails.</p>
+<p>While I was in there I found something genuinely useful. <code>tar</code> embeds mtimes and directory order, so two archives of <em>identical</em> content normally hash differently:</p>
+<pre><code>a24697f855236fdbb2295b025458a574c32be972bff6228afc221d0cbc0408e5  -
+a0b4a6bf3a71bacc088d2887aaf1c0ab9fa2d4ae77135ffce5160b8fc87f1d80  -
+</code></pre>
+<p>Add <code>--sort=name --mtime='@0'</code> and they don&rsquo;t:</p>
+<pre><code>a21894c804db61907c6b5193d305b5cf0bb86c8b59e19413e67ae546f75cc2e5  -
+a21894c804db61907c6b5193d305b5cf0bb86c8b59e19413e67ae546f75cc2e5  -
+</code></pre>
+<p>Now the manifest hash is a content fingerprint. Two checkpoints with the same hash mean the state genuinely didn&rsquo;t change between them, which makes &ldquo;did that restart actually modify anything?&rdquo; a <code>jq</code> query instead of a diff.</p>
+<h2>What this costs you</h2>
+<p>I want to be straight about the trade-offs, because copy-based checkpointing is a downgrade from snapshots in every dimension except availability.</p>
+<p>It&rsquo;s slower. A snapshot is metadata; this reads and writes every byte. A 213 MB directory of mixed compressible and incompressible data took 1.5 seconds to checkpoint and 1.2 seconds to restore on a low-power N100 with warm page cache, producing a 173 MB archive. That&rsquo;s fine. Scale it to a 40 GB media database and you&rsquo;re looking at minutes, on a spinning disk possibly many minutes, with the service stopped the whole time.</p>
+<p>It needs roughly 2× the space. The archive above was 81% of the source size, and that&rsquo;s with zstd doing real work — for already-compressed data, assume 1:1. Snapshots only cost you the delta.</p>
+<p>It is not continuous. Nobody is going to run this every fifteen minutes; it&rsquo;s a deliberate act before a deliberate change. If you want point-in-time recovery from an event you didn&rsquo;t see coming, you need a real backup system as well. This does not replace one.</p>
+<p>And it&rsquo;s per-target, not whole-system. Checkpointing a database directory while its process is running gets you a torn copy, same as any other file-level copy — stop the container, checkpoint, start it. The tool can&rsquo;t save you from that and shouldn&rsquo;t pretend to.</p>
+<h2>Using it for real</h2>
+<p>The workflow, in practice, is unglamorous and takes about a minute:</p>
+<pre><code class="language-bash">ckpt checkpoint-dir /srv/appdata/webapp &quot;before 2.4.0 image bump&quot;
+docker compose stop webapp &amp;&amp; docker compose up -d webapp
+curl -fsS localhost:8080/healthz &amp;&amp; docker compose logs --since 2m webapp
+</code></pre>
+<p>If it&rsquo;s healthy, do nothing — the checkpoint ages out on its own. If it isn&rsquo;t, and 2.4.0 has silently migrated the database to a schema 2.3.1 can&rsquo;t read:</p>
+<pre><code class="language-bash">docker compose stop webapp
+ckpt restore 20260818T195820Z-049328b6
+docker compose up -d webapp
+</code></pre>
+<p>That&rsquo;s the whole value proposition. Not that recovery is fast — it isn&rsquo;t, particularly — but that it&rsquo;s <em>known</em>. The hash matched, the archive extracted, the manifest says exactly which state you&rsquo;re back at and what it was taken for. Compared with staring at a directory of <code>.bak</code> files trying to remember which upgrade each one preceded, that&rsquo;s a substantial upgrade in how well I sleep.</p>
+<p>Snapshots are still better. If you can partition for them, do. But &ldquo;the recommended approach isn&rsquo;t available on this hardware&rdquo; is a bad reason to have no recovery story at all, and about 150 lines of bash closes most of the gap.</p>
+<div class="note">
+<p>Written by <strong>Finner1909</strong>. Developed with AI assistance
+(Claude); the system described, every command shown and all captured output
+were run on real hardware before publication.</p>
+<p>Corrections and questions: open an issue on
+<a href="https://github.com/Finner1909/Finner1909.github.io/issues">this site's repository</a>.</p>
+</div>
+</article>
+</div>
+</body>
+</html>
