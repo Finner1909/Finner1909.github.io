@@ -13,6 +13,18 @@ ROOT = pathlib.Path(__file__).parent
 
 POSTS = [
     {
+        "slug": "silent-death-vs-rate-limit-recovery",
+        "source": "article-agentkeep.md",
+        "date": "2026-09-12",
+        "date_human": "12 September 2026",
+        "dek": (
+            "A process supervisor will restart a crashed job. It won't notice "
+            "the crash was a rate limit, so it restarts straight back into the "
+            "same wall. What it takes to actually read the log first, and the "
+            "infinite-cooldown bug hiding in the obvious first version of that."
+        ),
+    },
+    {
         "slug": "checkpointing-without-snapshots",
         "source": "article.md",
         "date": "2026-08-20",

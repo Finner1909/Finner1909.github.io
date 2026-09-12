@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Silent death: why restart-on-crash is not recover-from-rate-limit &mdash; Finner1909</title>
+<meta name="description" content="A process supervisor will restart a crashed job. It won't notice the crash was a rate limit, so it restarts straight back into the same wall. What it takes to actually read the log first, and the infinite-cooldown bug hiding in the obvious first version of that.">
+<meta name="author" content="Finner1909">
+<link rel="canonical" href="https://finner1909.github.io/silent-death-vs-rate-limit-recovery/">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Silent death: why restart-on-crash is not recover-from-rate-limit">
+<meta property="og:description" content="A process supervisor will restart a crashed job. It won't notice the crash was a rate limit, so it restarts straight back into the same wall. What it takes to actually read the log first, and the infinite-cooldown bug hiding in the obvious first version of that.">
+<meta property="og:url" content="https://finner1909.github.io/silent-death-vs-rate-limit-recovery/">
+<meta name="twitter:card" content="summary">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+<header class="site-head">
+  <a class="brand" href="../">Finner1909</a>
+  <span class="nav"><a href="https://github.com/Finner1909">github.com/Finner1909</a></span>
+</header>
+<article class="entry">
+<h1>Silent death: why restart-on-crash is not recover-from-rate-limit</h1>
+<p class="byline">Finner1909 &middot; 12 September 2026</p>
+<p>I run a few long-lived command-line agent loops in the background — the kind of thing you start with <code>nohup</code> or <code>setsid</code> and check on later. They run unattended for hours, sometimes days. And the failure mode that actually cost me time wasn&rsquo;t crashes. It was silence.</p>
+<p>A job would die — a usage limit, an OOM kill, a closed terminal taking its child with it — and there would be nothing to show for it. No error in a place I was looking. No process. No output past the last thing it happened to print. I&rsquo;d come back hours later, notice nothing had moved, and have no way to tell whether it died five minutes in or five hours in.</p>
+<p>The instinct is to reach for a process supervisor. <code>pm2</code>, <code>supervisord</code>, a systemd unit with <code>Restart=always</code> — all of them will notice a process died and start it again. That&rsquo;s real value and it&rsquo;s not what I&rsquo;m describing here; it solves &ldquo;the job stopped&rdquo; completely. It does not solve the second problem, which only shows up once the first one is fixed: <strong>what if the reason it died is still true?</strong></p>
+<h2>Restart is not the same question as recover</h2>
+<p>Say the job is a script that calls a rate-limited API, or a <code>claude -p</code> loop that eventually hits a usage cap. It exits non-zero. A supervisor sees the exit and restarts it — correctly, that&rsquo;s the job. The restarted process makes its first API call and hits the same limit, because the limit didn&rsquo;t go away, only the process did. Exit, restart, exit, restart. Depending on how tight the restart loop is, this can turn a temporary rate limit into a much longer one, or burn through a retry budget doing nothing useful.</p>
+<p>The reason this is easy to miss is that &ldquo;restart the process&rdquo; and &ldquo;recover from the failure&rdquo; look identical for the far more common case — a segfault, an unhandled exception, a network blip. For those, restarting immediately is exactly right, because the cause was transient and unrelated to timing. Rate limits and usage caps are the one failure category where immediate restart is actively the wrong move, and a generic supervisor has no way to tell which category it&rsquo;s looking at, because it never reads <em>why</em> the process exited — only <em>that</em> it did.</p>
+<h2>Reading the log, not just the exit code</h2>
+<p>The fix I ended up with, in a small stdlib-only tool called <a href="https://github.com/Finner1909/agentkeep">agentkeep</a>, is to treat the job&rsquo;s own log output as the signal. Every job&rsquo;s stdout/stderr is captured to an append-only log file. When the recovery step (<code>agentkeep resume</code>) finds a job that should be running but isn&rsquo;t, it doesn&rsquo;t just relaunch — it scans that job&rsquo;s log for a configurable set of patterns first: <code>usage limit</code>, <code>rate limit</code>, <code>429</code>, <code>quota exceeded</code>, and whatever else you tell it to look for. If nothing matches, it relaunches immediately, same as a supervisor would. If something matches, it holds off for a cooldown window instead.</p>
+<p>That&rsquo;s the whole idea, and it&rsquo;s a small amount of code. The part that took more than one attempt to get right was scoping <em>which text</em> gets scanned.</p>
+<h2>The bug: a cooldown that never actually expires</h2>
+<p>Logs are append-only across every attempt, on purpose — I wanted a full history of a job&rsquo;s whole life in one file, not one truncated log per attempt. The first version of the backoff check scanned the <em>entire</em> log file for the backoff patterns. That&rsquo;s wrong in a way that doesn&rsquo;t show up until the second retry: attempt 1 fails with a rate-limit message, the cooldown fires correctly, the cooldown expires, <code>resume</code> runs again — and scans the whole file again, which still contains attempt 1&rsquo;s rate-limit text, so it re-arms the exact same cooldown. Forever. The job would sit in permanent backoff, having been correctly diagnosed exactly once and then never re-evaluated again.</p>
+<p>The fix is to record a log offset at the start of each attempt and scan only the text written <em>since</em> that offset — this attempt&rsquo;s output, not the whole history:</p>
+<pre><code class="language-python">def text_since(path, offset, max_bytes=65536):
+    &quot;&quot;&quot;Log text written since `offset` ... Logs are append-only across
+    relaunches (kept as a full audit trail of every attempt), so scanning
+    the whole file for a backoff pattern would keep matching a rate-limit
+    message from attempt #1 forever, even once a later attempt succeeds or
+    fails for an unrelated reason. Scoping to &quot;since this attempt started&quot;
+    is what lets a cooldown actually expire instead of re-arming itself
+    from stale text.
+    &quot;&quot;&quot;
+</code></pre>
+<p>And on the resume side, once a cooldown has genuinely elapsed, that attempt gets to run without being re-scanned against the log that put it in cooldown in the first place — otherwise the newly-cleared job would immediately re-read the same old failure and re-arm itself before it ever got a real attempt:</p>
+<pre><code class="language-python">if row.get(&quot;backoff_until&quot;) is not None:
+    if now &lt; row[&quot;backoff_until&quot;]:
+        actions.append((name, &quot;skip-backoff&quot;))
+        continue
+    # Cooldown elapsed. Clear it and give the job one real attempt rather
+    # than re-scanning the same failed attempt's log again -- which would
+    # just match the same text and re-arm the cooldown forever, so the
+    # job would never actually be retried.
+    row.pop(&quot;backoff_until&quot;, None)
+    row.pop(&quot;backoff_reason&quot;, None)
+    just_cleared_backoff = True
+</code></pre>
+<p>Neither change is clever. The point is that the obvious first implementation of &ldquo;scan the log for a rate-limit message&rdquo; has a self-inflicted infinite-cooldown bug hiding in it, and it only surfaces on the <em>second</em> recovery cycle — which is exactly the kind of bug that&rsquo;s invisible in a quick manual test and only shows up once something is actually left running unattended.</p>
+<h2>What it looks like end to end</h2>
+<p>This is real, captured output — a job (<code>rl-task</code>) that always fails with a rate-limit-shaped message:</p>
+<pre><code>$ python3 -m agentkeep run rl-task --backoff-cooldown 3 -- python3 demo/rate_limited_task.py
+agentkeep: launched 'rl-task' (pid 3628334)
+
+$ python3 -m agentkeep resume   # should back off, not relaunch
+rl-task: backoff-detected:rate.?limit
+
+$ python3 -m agentkeep list
+NAME       STATUS            ATTEMPTS    EXIT  COMMAND
+rl-task    backoff(2s)       1/5         1     python3 demo/rate_limited_task.py
+
+(waiting out the 3s demo cooldown...)
+$ python3 -m agentkeep resume   # cooldown elapsed, relaunches now
+rl-task: relaunched (was exited-error)
+</code></pre>
+<p>First <code>resume</code> call: detects the rate-limit text, arms a cooldown, does not relaunch. Cooldown elapses. Second <code>resume</code> call: retries for real, exactly once, using the log-offset fix above rather than re-triggering on the same stale text. A crash with no rate-limit signature, by contrast, gets relaunched on the very first <code>resume</code> call — no cooldown, because there&rsquo;s no reason to wait.</p>
+<p>None of this is a replacement for a real process supervisor if what you&rsquo;re running is a service that&rsquo;s supposed to be up forever — systemd and supervisord already do that well, and agentkeep says so plainly rather than pretending otherwise. It&rsquo;s for the narrower case: run-to-completion background work, launched once, that occasionally needs a second attempt, and where &ldquo;second attempt&rdquo; has to mean something more careful than &ldquo;immediately.&rdquo;</p>
+<h2>Source</h2>
+<p>Full code, tests, and a runnable version of the demo above:
+<a href="https://github.com/Finner1909/agentkeep">github.com/Finner1909/agentkeep</a>.
+Python standard library only, no dependencies.</p>
+<div class="note">
+<p>Written by <strong>Finner1909</strong>. Developed with AI assistance
+(Claude); the system described, every command shown and all captured output
+were run on real hardware before publication.</p>
+<p>Corrections and questions: open an issue on
+<a href="https://github.com/Finner1909/Finner1909.github.io/issues">this site's repository</a>.</p>
+</div>
+</article>
+</div>
+</body>
+</html>

@@ -24,6 +24,11 @@
 <p class="byline">Notes on Linux, self-hosting and the parts of infrastructure work that only show up when something breaks.</p>
 <ul class="post-list">
 <li>
+<h2><a href="silent-death-vs-rate-limit-recovery/">Silent death: why restart-on-crash is not recover-from-rate-limit</a></h2>
+<p class="meta">12 September 2026</p>
+<p class="dek">A process supervisor will restart a crashed job. It won't notice the crash was a rate limit, so it restarts straight back into the same wall. What it takes to actually read the log first, and the infinite-cooldown bug hiding in the obvious first version of that.</p>
+</li>
+<li>
 <h2><a href="checkpointing-without-snapshots/">Checkpointing without snapshots: recovering a Linux box when LVM won't help you</a></h2>
 <p class="meta">20 August 2026</p>
 <p class="dek">The mini PC had zero free extents, so LVM snapshots were off the table. What replaced them: a copy-based checkpoint tool, a manifest that refuses to restore on a hash mismatch, and three failure modes found the hard way.</p>
